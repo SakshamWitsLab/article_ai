@@ -1,0 +1,28 @@
+{
+  "name": "stet",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "apps/server",
+    "apps/web",
+    "apps/extension",
+    "packages/shared"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n api,web -c blue,magenta \"npm run dev -w @stet/server\" \"npm run dev -w @stet/web\"",
+    "dev:server": "npm run dev -w @stet/server",
+    "dev:web": "npm run dev -w @stet/web",
+    "build": "npm run build -w @stet/web",
+    "start": "npm run start -w @stet/server",
+    "typecheck": "npm run typecheck -w @stet/shared && npm run typecheck -w @stet/server && npm run typecheck -w @stet/web",
+    "test": "npm run test -w @stet/shared && npm run test -w @stet/server",
+    "e2e": "npm run build && node e2e/smoke.mjs"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1",
+    "playwright": "^1.57.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3"
+  }
+}

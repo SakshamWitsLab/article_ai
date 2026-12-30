@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mock Medium editor — Stet test fixture</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: Georgia, 'Times New Roman', serif;
+        color: #242424;
+      }
+      body {
+        margin: 0;
+        background: #ffffff;
+      }
+      .mock-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 10px 22px;
+        border-bottom: 1px solid #e6e6e6;
+        background: #fafafa;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        font-size: 13px;
+      }
+      .mock-bar strong {
+        letter-spacing: 0.02em;
+      }
+      .mock-bar button {
+        padding: 6px 14px;
+        border: 0;
+        border-radius: 999px;
+        background: #191919;
+        color: #fff;
+        font: inherit;
+        cursor: pointer;
+      }
+      .mock-note {
+        max-width: 700px;
+        margin: 16px auto 0;
+        padding: 0 24px;
+        color: #6b6b6b;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        font-size: 12px;
+        line-height: 1.5;
+      }
+      .page {
+        max-width: 700px;
+        margin: 0 auto;
+        padding: 28px 24px 80px;
+      }
+      [data-testid='storyTitle'] {
+        margin: 16px 0 8px;
+        font-size: 42px;
+        font-weight: 700;
+        line-height: 1.12;
+        letter-spacing: -0.02em;
+        outline: none;
+      }
+      [data-testid='storyTitle']:empty::before {
+        content: 'Title';
+        color: #b3b3b1;
+      }
+      [data-testid='storySubtitle'] {
+        margin: 0 0 26px;
+        color: #6b6b6b;
+        font-size: 22px;
+        line-height: 1.35;
+        outline: none;
+      }
+      [data-testid='storySubtitle']:empty::before {
+        content: 'Tell your story…';
+        color: #c4c4c2;
+      }
+      .postArticle-content .graf--title {
+        margin: 16px 0 8px;
+        font-size: 42px;
+        line-height: 1.12;
+        letter-spacing: -0.02em;
+        outline: none;
+      }
+      .postArticle-content .graf--subtitle {
+        margin: 0 0 26px;
+        color: #6b6b6b;
+        font-size: 22px;
+        font-weight: 400;
+        line-height: 1.35;
+        outline: none;
+      }
+      .editor-inner,
+      .postArticle-content {
+        min-height: 260px;
+        font-size: 19px;
+        line-height: 1.6;
+        outline: none;
+      }
+      .editor-inner:empty::before,
+      .postArticle-content:empty::before {
+        content: 'Write your story…';
+        color: #c4c4c2;
+        pointer-events: none;
+      }
+      .editor-inner h2,
+      .editor-inner h3,
+      .postArticle-content h2,
+      .postArticle-content h3 {
+        line-height: 1.2;
+        letter-spacing: -0.01em;
+      }
+      .editor-inner pre,
+      .postArticle-content pre {
+        overflow-x: auto;
+        padding: 14px 16px;
+        border-radius: 4px;
+        background: #f4f4f2;
+        font-family: Menlo, Consolas, monospace;
+        font-size: 14px;
+        line-height: 1.5;
+        white-space: pre;
+      }
+      .editor-inner blockquote,
+      .postArticle-content blockquote {
+        margin-left: 0;
+        padding-left: 18px;
+        border-left: 3px solid #242424;
+        font-style: italic;
+      }
+      .editor-inner img,
+      .postArticle-content img {
+        max-width: 100%;
+        height: auto;
+      }
+      .editor-inner figure,
+      .postArticle-content figure {
+        margin: 24px 0;
+      }
+      .editor-inner figcaption,
+      .postArticle-content figcaption {
+        margin-top: 6px;
+        color: #6b6b6b;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        font-size: 13px;
+        text-align: center;
+      }
+      .mock-stats {
+        margin-top: 26px;
+        padding-top: 12px;
+        border-top: 1px solid #e6e6e6;
+        color: #6b6b6b;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        font-size: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="mock-bar">
+      <strong>Mock Medium editor</strong>
+      <button id="publish-button" type="button">Publish</button>
+    </div>
+    <p class="mock-note">
+      Test fixture only. This page imitates a Medium story editor’s fields, rich-paste handling, data-URI image stripping
+      and file-upload path so the Stet Chrome extension can be verified without a live Medium account. The Publish button
+      only counts clicks.
+    </p>
+    <main class="page">
+      <h1 data-testid="storyTitle" contenteditable="true" spellcheck="false"></h1>
+      <p data-testid="storySubtitle" contenteditable="true" spellcheck="false"></p>
+      <div class="editor-inner" data-testid="storyContent" contenteditable="true" spellcheck="false"></div>
+      <div class="mock-stats" id="mock-stats">empty</div>
+    </main>
+
+    <script>
+      window.__mockMedium = {
+        publishClicks: 0,
+        pastes: 0,
+        mediaPastes: 0,
+        trustedTextPastes: 0,
+        untrustedIgnored: 0,
+        uploadSeq: 0,
+        uploads: [],
+      };
+      const params = new URLSearchParams(location.search);
+      const mode = params.get('mode') || '';
+      const modes = new Set(mode.split(/[\s,+]+/).filter(Boolean));
+      const isUnified = modes.has('unified') || modes.has('live');
+      const trustedOnly = modes.has('trusted') || modes.has('live');
+      const noTitle = modes.has('notitle');
+      const dropOnly = modes.has('droponly');
+      const noFiles = modes.has('nofiles');
+      const noPaste = modes.has('nopaste');
+      const stats = document.getElementById('mock-stats');
+      const publishButton = document.getElementById('publish-button');
+
+      publishButton.addEventListener('click', () => {
+        window.__mockMedium.publishClicks += 1;
+      });
+
+      if (isUnified) {
+        // Current Medium (2026): one contenteditable editor root contains the
+        // title block (.graf--title), optional subtitle block and body blocks.
+        const titleNode = document.querySelector('[data-testid="storyTitle"]');
+        const subtitleNode = document.querySelector('[data-testid="storySubtitle"]');
+        const oldEditor = document.querySelector('.editor-inner');
+        titleNode.remove();
+        subtitleNode.remove();
+        const unified = document.createElement('div');
+        unified.className = 'postArticle-content';
+        unified.setAttribute('contenteditable', 'true');
+        unified.setAttribute('data-testid', 'storyContent');
+        unified.spellcheck = false;
+        unified.innerHTML =
+          '<h3 class="graf graf--title"><br></h3><p class="graf graf--p"><br></p>';
+        oldEditor.replaceWith(unified);
+      } else if (noTitle) {
+        document.querySelector('[data-testid="storyTitle"]').remove();
+        document.querySelector('[data-testid="storySubtitle"]').remove();
+      }
+
+      const editor = isUnified ? document.querySelector('.postArticle-content') : document.querySelector('.editor-inner');
+
+      function sanitize(html) {
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        const allowed = new Set([
+          'P', 'H1', 'H2', 'H3', 'H4', 'BLOCKQUOTE', 'UL', 'OL', 'LI', 'PRE', 'CODE',
+          'STRONG', 'B', 'EM', 'I', 'S', 'A', 'IMG', 'FIGURE', 'FIGCAPTION', 'HR', 'BR', 'SPAN',
+        ]);
+        doc.body.querySelectorAll('*').forEach((el) => {
+          if (!allowed.has(el.tagName)) {
+            if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') {
+              el.remove();
+            } else {
+              el.replaceWith(...Array.from(el.childNodes));
+            }
+            return;
+          }
+          for (const attr of Array.from(el.attributes)) {
+            if (/^on/i.test(attr.name)) el.removeAttribute(attr.name);
+            if (attr.name === 'class' && el.tagName !== 'CODE') el.removeAttribute(attr.name);
+            if (attr.name === 'style') el.removeAttribute(attr.name);
+          }
+        });
+        // Live Medium only accepts its own CDN image URLs in pasted HTML;
+        // data-URI and other inline images are stripped before insertion.
+        doc.body.querySelectorAll('img').forEach((el) => {
+          const src = el.getAttribute('src') || '';
+          if (!/^https?:\/\//i.test(src)) {
+            const figure = el.closest('figure');
+            el.remove();
+            if (figure && !figure.querySelector('img')) figure.remove();
+          }
+        });
+        return doc.body.innerHTML;
+      }
+
+      function normalizeUnifiedHtml(clean) {
+        const temp = document.createElement('div');
+        temp.innerHTML = clean;
+        const blocks = Array.from(temp.children);
+        blocks.forEach((el, index) => {
+          if (index === 0 && /^H[1-4]$/i.test(el.tagName)) {
+            el.classList.add('graf', 'graf--title');
+          } else if (index === 1 && el.tagName === 'H4') {
+            el.classList.add('graf', 'graf--subtitle');
+          } else if (el.tagName === 'P') {
+            el.classList.add('graf', 'graf--p');
+          }
+        });
+        return temp.innerHTML;
+      }
+
+      function updateStats() {
+        const text = (editor.textContent || '').replace(/\s+/g, ' ').trim();
+        const images = editor.querySelectorAll('img').length;
+        const pre = editor.querySelectorAll('pre').length;
+        stats.textContent = `${text.length} body chars · ${images} images · ${pre} code blocks · ${window.__mockMedium.pastes} pastes · ${window.__mockMedium.mediaPastes} uploads`;
+        window.__mockMedium.bodyTextLength = text.length;
+        window.__mockMedium.images = images;
+        window.__mockMedium.codeBlocks = pre;
+      }
+
+      function detectImageFile(dataTransfer) {
+        if (!dataTransfer) return null;
+        const files = dataTransfer.files ? Array.from(dataTransfer.files) : [];
+        const direct = files.find((file) => /^image\//i.test(file.type));
+        if (direct) return direct;
+        const items = dataTransfer.items ? Array.from(dataTransfer.items) : [];
+        for (const item of items) {
+          if (item.kind === 'file' && /^image\//i.test(item.type)) {
+            const file = item.getAsFile();
+            if (file) return file;
+          }
+        }
+        return null;
+      }
+
+      function insertUploadedFigure(file) {
+        const selection = window.getSelection();
+        if (!selection || !selection.rangeCount) return false;
+        const range = selection.getRangeAt(0);
+        const ancestor = range.commonAncestorContainer;
+        const node = ancestor.nodeType === 3 ? ancestor.parentNode : ancestor;
+        if (!node || (node !== editor && !editor.contains(node))) return false;
+
+        window.__mockMedium.uploadSeq += 1;
+        window.__mockMedium.uploads.push(file.name || 'image');
+        const seq = window.__mockMedium.uploadSeq;
+        const safeName = String(file.name || 'image').replace(/[^a-zA-Z0-9._-]+/g, '-');
+        const uploadUrl = `https://miro.medium.com/v2/mock-upload-${seq}-${safeName}`;
+
+        const figure = document.createElement('figure');
+        figure.className = 'graf graf--figure';
+        const img = document.createElement('img');
+        img.className = 'graf-image';
+        let previewUrl = '';
+        try {
+          previewUrl = URL.createObjectURL(file);
+          img.src = previewUrl;
+        } catch {
+          img.src = uploadUrl;
+        }
+        const caption = document.createElement('figcaption');
+        caption.className = 'graf--figcaption';
+        caption.contentEditable = 'true';
+        figure.append(img, caption);
+
+        // Replace the selected placeholder block the way Medium replaces a
+        // text placeholder with its image figure block.
+        let top = node;
+        if (top !== editor) {
+          while (top.parentElement && top.parentElement !== editor) top = top.parentElement;
+        }
+        if (top === editor) {
+          if (!range.collapsed) range.deleteContents();
+          range.insertNode(figure);
+        } else if (top.parentElement === editor) {
+          top.replaceWith(figure);
+        } else {
+          editor.appendChild(figure);
+        }
+        try {
+          const after = document.createRange();
+          after.setStartAfter(figure);
+          after.collapse(true);
+          selection.removeAllRanges();
+          selection.addRange(after);
+        } catch {
+          // selection cleanup is best effort
+        }
+
+        if (previewUrl) {
+          window.setTimeout(() => {
+            img.src = uploadUrl;
+            try {
+              URL.revokeObjectURL(previewUrl);
+            } catch {
+              // ignore
+            }
+            updateStats();
+          }, 140);
+        } else {
+          updateStats();
+        }
+        return true;
+      }
+
+      if (!noPaste) {
+        editor.addEventListener('paste', (event) => {
+          if (trustedOnly && !event.isTrusted) {
+            // Live Medium does not run its paste handling for synthetic events.
+            window.__mockMedium.untrustedIgnored += 1;
+            return;
+          }
+          const imageFile = detectImageFile(event.clipboardData);
+          if (imageFile) {
+            if (noFiles || dropOnly) {
+              // Reject the upload but stop the browser's default file paste so
+              // the failure path behaves like a Medium upload rejection.
+              event.preventDefault();
+              if (event.isTrusted) window.__mockMedium.mediaRejectedPastes = (window.__mockMedium.mediaRejectedPastes || 0) + 1;
+              return;
+            }
+            event.preventDefault();
+            if (insertUploadedFigure(imageFile)) {
+              window.__mockMedium.mediaPastes += 1;
+              updateStats();
+            }
+            return;
+          }
+
+          const html = event.clipboardData && event.clipboardData.getData('text/html');
+          const text = event.clipboardData && event.clipboardData.getData('text/plain');
+          if (!html && !text) return;
+          event.preventDefault();
+          window.__mockMedium.pastes += 1;
+          if (event.isTrusted) window.__mockMedium.trustedTextPastes += 1;
+          const selection = window.getSelection();
+          if (!selection || !selection.rangeCount) return;
+          const range = selection.getRangeAt(0);
+          const container = range.commonAncestorContainer;
+          if (container !== editor && !editor.contains(container)) return;
+          let clean = html
+            ? sanitize(html)
+            : escapeHtml(text).split(/\n{2,}/).map((chunk) => `<p>${chunk.replace(/\n/g, '<br>')}</p>`).join('');
+          if (isUnified) clean = normalizeUnifiedHtml(clean);
+          const fragment = range.createContextualFragment(clean);
+          range.deleteContents();
+          range.insertNode(fragment);
+          const after = document.createRange();
+          after.selectNodeContents(editor);
+          after.collapse(false);
+          selection.removeAllRanges();
+          selection.addRange(after);
+          updateStats();
+        });
+      }
+
+      if (!noPaste && !noFiles) {
+        editor.addEventListener('dragover', (event) => {
+          if (trustedOnly && !event.isTrusted) return;
+          if (!detectImageFile(event.dataTransfer)) return;
+          event.preventDefault();
+          try {
+            event.dataTransfer.dropEffect = 'copy';
+          } catch {
+            // ignore
+          }
+        });
+        editor.addEventListener('drop', (event) => {
+          if (trustedOnly && !event.isTrusted) {
+            window.__mockMedium.untrustedIgnored += 1;
+            return;
+          }
+          const imageFile = detectImageFile(event.dataTransfer);
+          if (!imageFile) return;
+          event.preventDefault();
+          if (insertUploadedFigure(imageFile)) {
+            window.__mockMedium.mediaPastes += 1;
+            updateStats();
+          }
+        });
+      }
+
+      // Test helper so the fixture can be reset between transfers.
+      window.__mockMedium.reset = () => {
+        if (isUnified) {
+          editor.innerHTML = '<h3 class="graf graf--title"><br></h3><p class="graf graf--p"><br></p>';
+        } else {
+          document.querySelector('[data-testid="storyTitle"]').textContent = '';
+          document.querySelector('[data-testid="storySubtitle"]').textContent = '';
+          editor.innerHTML = '';
+        }
+        window.__mockMedium.pastes = 0;
+        window.__mockMedium.mediaPastes = 0;
+        window.__mockMedium.trustedTextPastes = 0;
+        window.__mockMedium.untrustedIgnored = 0;
+        window.__mockMedium.uploads = [];
+        updateStats();
+      };
+
+      function escapeHtml(value) {
+        return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      }
+    </script>
+  </body>
+</html>

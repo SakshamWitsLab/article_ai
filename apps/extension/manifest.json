@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "Stet — Medium transfer",
+  "short_name": "Stet",
+  "version": "0.1.1",
+  "description": "Insert an approved draft from your local Stet desk into an open Medium story draft. Stet never clicks Publish.",
+  "permissions": ["storage", "activeTab", "scripting", "clipboardWrite", "debugger"],
+  "host_permissions": [
+    "http://127.0.0.1:4317/*",
+    "http://localhost:4317/*",
+    "https://medium.com/*",
+    "https://*.medium.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Stet — send an approved draft to Medium",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://medium.com/*", "https://*.medium.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
