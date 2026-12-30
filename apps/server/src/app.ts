@@ -54,11 +54,9 @@ const transferResultSchema = z.object({
 });
 
 const imageConfigPatchSchema = z.object({
-  apiKey: z.string().max(400).optional(),
-  clearApiKey: z.boolean().optional(),
-  models: z.array(z.object({ id: z.string().min(1), enabled: z.boolean() })).max(20).optional(),
-  resetExhausted: z.boolean().optional(),
-  resetModels: z.boolean().optional(),
+  accountId: z.string().max(200).optional(),
+  apiToken: z.string().max(400).optional(),
+  clearCredentials: z.boolean().optional(),
 });
 
 const generateImagesSchema = z.object({
@@ -258,7 +256,7 @@ export function createApp(options: AppOptions): Hono {
   });
 
   // ---------------------------------------------------------------------------
-  // Image generation (Gemini image models)
+  // Image generation (Cloudflare Workers AI / FLUX.1 schnell)
   // ---------------------------------------------------------------------------
 
   app.get('/api/image-generation/config', (c) => c.json({ config: imageGeneration.getPublicConfig() }));
@@ -289,19 +287,14 @@ export function createApp(options: AppOptions): Hono {
     if (markers.length === 0) {
       return errorResponse(c, 'No image markers found. Write ({[ description ]}) in a paragraph first.', 400);
     }
-    if (!imageGeneration.resolveApiKey().key) {
-      return errorResponse(c, 'No Gemini API key is configured. Add one in Image generation settings.', 422, {
-        code: 'api-key-missing',
-        config: imageGeneration.getPublicConfig(),
-      });
+    if (!imageGeneration.isConfigured()) {
+      return errorResponse(
+        c,
+        'Cloudflare Workers AI is not configured. Add your Account ID and API Token in Image generation settings or .env.',
+        422,
+        { code: 'credentials-missing', config: imageGeneration.getPublicConfig() },
+      );
     }
-    if (imageGeneration.getEligibleModels().length === 0) {
-      return errorResponse(c, 'All image models are disabled or marked exhausted. Enable one or reset exhausted models in settings.', 422, {
-        code: 'no-models',
-        config: imageGeneration.getPublicConfig(),
-      });
-    }
-
     const replacements: ImageReplacement[] = [];
     const generated: Array<{ description: string; assetId: string; model: string }> = [];
     const failed: Array<Record<string, unknown>> = [];

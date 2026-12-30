@@ -8,6 +8,11 @@ import { Store } from './store.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '../../..');
+try {
+  process.loadEnvFile(path.join(repoRoot, '.env'));
+} catch (error) {
+  if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+}
 const dataDir = process.env.STET_DATA_DIR ? path.resolve(process.env.STET_DATA_DIR) : path.join(repoRoot, 'data');
 const webDist = path.join(repoRoot, 'apps/web/dist');
 const port = Number(process.env.PORT ?? 4317);

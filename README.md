@@ -2,7 +2,7 @@
 
 Stet is a local-first writing desk for drafting Medium articles, plus a Chrome extension that carries an approved draft into an open Medium story draft without losing its structure.
 
-Everything you write lives on this computer in SQLite. The web app handles writing, images, formulas, optional Gemini image generation, preflight checks and exports. The extension uses your logged-in Medium browser tab to fill the story editor, then stops. **You review in Medium and publish yourself.**
+Everything you write lives on this computer in SQLite. The web app handles writing, images, formulas, Cloudflare Workers AI image generation, preflight checks and exports. The extension uses your logged-in Medium browser tab to fill the story editor, then stops. **You review in Medium and publish yourself.**
 
 ## Quick start
 
@@ -33,9 +33,9 @@ npm run dev
 - **Code blocks** — choose the language in the toolbar; `⌘Enter` (Ctrl+Enter) leaves the block.
 - **Formulas** — inline formulas are edited in place (click the rendered math). Display formulas open a dialog with live KaTeX preview. A rough Unicode conversion of an inline formula produces a preflight warning and can be fixed in place.
 - **Images** — use the image button, paste an image, or drop one onto the page. PNG, JPEG, WebP and GIF up to 15 MB are accepted. Add a caption and alt text in the figure; alt text is required for a clean Medium check.
-- **AI image markers** — write `({[ description ]})` inside a paragraph, then click **Generate images** in the toolbar. The description is sent to Gemini and the marker is replaced in place by an image with that description as alt text (caption starts empty). The paragraph splits into before-text → image → after-text, preserving surrounding formatting. Multiple markers generate in reading order; a failed marker stays in the text so you can retry it. Markers are recognized only in top-level paragraphs, not in headings, code blocks, lists or quotes.
-- **Image settings** — the **Image generation** panel in Draft details stores the Gemini API key locally (masked, never returned by the server) and lists the three supported models, `gemini-3.1-flash-image`, `gemini-2.5-flash-image` and `gemini-3.1-flash-lite-image`, in quality-first order. Reorder or disable models, save the order, and restore defaults. If a model reports quota exhaustion (429/`RESOURCE_EXHAUSTED`) or is unavailable, Stet automatically falls back to the next enabled model, marks that model **Exhausted**, and remembers the status in SQLite until you click **Reset exhausted**. Safety blocks, invalid keys and transient 5xx errors do not mark a model exhausted. When some markers succeed and others fail, the successful images are saved and the failures are reported in a toast.
-- **API key precedence** — the UI-saved key wins, then `STET_GEMINI_API_KEY`, then `GEMINI_API_KEY`, then the `DEFAULT_GEMINI_API_KEY` fallback constant in `apps/server/src/image-generation.ts` (empty by default in this checkout). If all enabled models are exhausted or disabled, generation stops with a clear message instead of trying disabled models.
+- **AI image markers** — write `({[ description ]})` inside a paragraph, then click **Generate images** in the toolbar. The description is sent to Cloudflare Workers AI (FLUX.1 [schnell]) and the marker is replaced in place by an image with that description as alt text (caption starts empty). The paragraph splits into before-text → image → after-text, preserving surrounding formatting. Multiple markers generate in reading order; a failed marker stays in the text so you can retry it. Markers are recognized only in top-level paragraphs, not in headings, code blocks, lists or quotes.
+- **Image settings** — Cloudflare Workers AI has a free tier: 10,000 neurons/day (roughly 50–170 FLUX.1 [schnell] images), no credit card required. In the Cloudflare dashboard open AI → Workers AI → Use REST API, copy the Account ID, and create an API token with Workers AI Read + Edit. Paste both in the **Image generation** panel (stored locally; the token is masked and never returned by the server) or set them in `.env`. When some markers succeed and others fail, the successful images are saved and the failures are reported in a toast.
+- **API key precedence** — the UI-saved Cloudflare Account ID and API token win, then `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` (aliases `CF_ACCOUNT_ID` / `CF_API_TOKEN`), including values loaded from the repo-root `.env` file.
 - **Autosave** — changes save to SQLite 700 ms after you pause, and at least every 2 seconds while you keep typing. The status pill in the top bar shows saved / unsaved / saving / needs attention. If another tab saved a newer version first, Stet shows a conflict banner: **Keep my edits** saves your version over it; **Load latest** reloads the server copy.
 - **Sidebar** — New draft, search drafts, switch between Drafts and Archived, restore archived drafts, and permanently delete them after confirmation. The three-dot menu duplicates a draft, exports it, or archives it.
 - **Draft details panel** — word count and reading time, tags (up to 5, 25 characters each), clickable outline, Medium preflight check, image generation settings, and the extension pairing panel.
@@ -104,7 +104,7 @@ For older separate-field editor layouts, Stet still fills title/subtitle fields 
 
 By default all local data lives in `data/`:
 
-- `data/stet.sqlite` (+ SQLite WAL files) — drafts, archive state, transfer receipts, hashed extension tokens, and local image-generation settings (API key override, model order/enabled flags, exhaustion status).
+- `data/stet.sqlite` (+ SQLite WAL files) — drafts, archive state, transfer receipts, hashed extension tokens, and the local Cloudflare Account ID / API token override.
 - `data/uploads/` — original uploaded images and generated images (stored as normal local assets).
 - `data/generated/math/` — cached formula PNGs and size metadata.
 
@@ -117,14 +117,14 @@ packages/shared   TipTap JSON → transfer model, preflight, Unicode inline math
                   plain text/outline, image-marker parsing/rewrite, HTML/Markdown
                   renderers and export helpers
 apps/server       Hono API on 127.0.0.1, node:sqlite store, sharp asset handling,
-                  MathJax formula PNG renderer, Gemini image-generation client
-                  with ordered exhaustion fallback, exports, extension auth/routes;
+                  MathJax formula PNG renderer, Cloudflare Workers AI FLUX image client,
+                  exports, extension auth/routes;
                   serves the built web app outside development
 apps/web          React + Vite + TipTap editor, inspector, image settings, dialogs, styles
 apps/extension    Manifest V3 extension: popup UI, background service worker,
                   Medium content script, bundled fonts and icons (no build)
 e2e               Playwright web suite, extension suite, mock Medium fixture and
-                  mock Gemini image server for web e2e
+                  mock Cloudflare image server for web e2e
 ```
 
 Runtime details:
@@ -134,7 +134,7 @@ Runtime details:
 - The extension fetches assets and formula PNGs on demand from the authenticated extension API. For insertion, the body is pasted with plain placeholder tokens for top-level media. On the unified Medium editor, body HTML and each media PNG are placed on the system clipboard and delivered with a real paste shortcut via Chrome's `debugger` bridge; the content script also tries a synthetic `ClipboardEvent` first, and legacy layouts fall back to synthetic file paste/drag-drop. A no-paste-handler page gets the resolved self-contained HTML via `execCommand('insertHTML')`. The extension never writes `innerHTML` directly on Medium.
 - Failed media keeps its PNG only in extension memory long enough for the result view's **Copy image** button; stored transfer receipts omit image bytes to stay within `chrome.storage.local` limits. Warnings are posted to Stet with the receipt and shown in the Draft details panel.
 - The extension's manual **Copy for Medium** path is prefetched during review so the copy button responds to a click.
-- Image markers are parsed in `@stet/shared` and rewritten on the server after generation. `apps/server/src/image-generation.ts` calls `generateContent` with `responseModalities: ["TEXT", "IMAGE"]`, stores the returned image through the normal asset store, and keeps exhaustion state in SQLite so later runs skip models marked exhausted. Model status is refreshed in the details panel after every generation attempt.
+- Image markers are parsed in `@stet/shared` and rewritten on the server after generation. `apps/server/src/image-generation.ts` calls Cloudflare Workers AI (`@cf/black-forest-labs/flux-1-schnell`) with the configured Account ID and API token, then stores the returned image through the normal asset store.
 
 ### Main API routes
 
@@ -147,8 +147,8 @@ Runtime details:
 | `POST /api/articles/:id/archive` / `restore` | Move between drafts and archive. |
 | `GET /api/articles/:id/export?format=md\|html\|json` | Download an export. |
 | `POST/GET /api/assets[/:id]` | Upload or serve an image (including generated images). |
-| `GET/PATCH /api/image-generation/config` | Read or update the masked API key, model order/enabled flags, and exhaustion resets. |
-| `POST /api/articles/:id/generate-images` | Rewrite `({[ description ]})` markers in top-level paragraphs into generated images, with ordered fallback. |
+| `GET/PATCH /api/image-generation/config` | Read or update the masked Cloudflare Account ID / API token. |
+| `POST /api/articles/:id/generate-images` | Rewrite `({[ description ]})` markers in top-level paragraphs into generated images. |
 | `POST /api/extension/pairing-code` | Create a one-time pairing code. |
 | `POST /api/extension/pair` | Exchange a code for a bearer token. |
 | `GET /api/extension/articles` | Authenticated list of drafts for the popup. |
@@ -172,7 +172,7 @@ Prerequisites for e2e:
 - Playwright Chromium is required by the extension suite: run `npx playwright install chromium` once.
 - The web suite uses installed Google Chrome if available and otherwise falls back to Chromium.
 - The extension suite loads the unpacked extension from `apps/extension` in Chromium and serves the mock Medium fixture at `https://medium.com/new-story`; it never opens live Medium. The fixture has modes for file paste, drop-only uploads, no media upload (manual recovery), no paste handler, and `live` (unified editor, trusted-paste-only, clipboard image uploads).
-- The web suite starts a local mock Gemini `generateContent` server and points the temporary Stet server at it with `STET_GEMINI_API_BASE`, so image-generation e2e never calls the real Gemini API. The mock exhausts the first model with a 429 and blocks prompts containing `unsafe`, exercising fallback, exhaustion badges, partial failure, marker retention, and settings UI.
+- The web suite starts a local mock Cloudflare Workers AI server and points the temporary Stet server at it with `STET_CLOUDFLARE_API_BASE`, so image-generation e2e never calls the real Cloudflare API. The mock blocks prompts containing `unsafe`, exercising credential saving, partial failure, marker retention, and settings UI.
 
 Environment variables:
 
@@ -180,12 +180,13 @@ Environment variables:
 | --- | --- | --- |
 | `PORT` | `4317` | API/production server. |
 | `STET_DATA_DIR` | `<repo>/data` | SQLite file, uploads, generated formulas. |
-| `STET_GEMINI_API_KEY` | unset | Server-side fallback Gemini API key when no key is saved in the UI. `GEMINI_API_KEY` is also accepted. |
-| `STET_GEMINI_API_BASE` | Google `v1beta` endpoint | Override the Gemini API base URL (used by the e2e mock and useful for a local proxy). |
+| `CLOUDFLARE_ACCOUNT_ID` | unset | Cloudflare account ID for Workers AI. `CF_ACCOUNT_ID` is also accepted. Can be set in a repo-root `.env` file. |
+| `CLOUDFLARE_API_TOKEN` | unset | Cloudflare API token with Workers AI Read + Edit. `CF_API_TOKEN` is also accepted. Can be set in a repo-root `.env` file. |
+| `STET_CLOUDFLARE_API_BASE` | Cloudflare API v4 | Override the Cloudflare API base URL (used by the e2e mock and useful for a local proxy). |
 | `NODE_ENV` | unset | `development` disables static web serving on the API port (Vite serves the app instead). |
 
 ## Project status
 
-Implemented: local-first writing desk, structured editor with images/formulas/code, marker-driven Gemini image generation with quality-first fallback and exhaustion-aware model settings, autosave with conflict handling, archive/search/duplicate, Markdown/HTML/JSON exports, extension pairing, approval sheet, insertion with native-style media upload, drop and no-paste fallbacks, manual media recovery via Copy image, persisted warnings, receipt, and automated unit, API, web and extension tests.
+Implemented: local-first writing desk, structured editor with images/formulas/code, marker-driven Cloudflare Workers AI FLUX.1 [schnell] image generation, autosave with conflict handling, archive/search/duplicate, Markdown/HTML/JSON exports, extension pairing, approval sheet, insertion with native-style media upload, drop and no-paste fallbacks, manual media recovery via Copy image, persisted warnings, receipt, and automated unit, API, web and extension tests.
 
 Deliberately out of scope for now: tables, inline-media embeds (YouTube etc.), collaborative editing, cloud sync, automatic publishing. Live Medium insertion uses the real clipboard paste path in version 0.1.1; do a quick smoke test on a throwaway Medium draft after updating and reloading the extension.

@@ -57,30 +57,26 @@ export interface ArticlePatch {
   baseVersion?: number;
 }
 
-export interface ImageModelState {
-  id: string;
-  enabled: boolean;
-  exhausted: boolean;
-  exhaustedAt: string | null;
-  exhaustedReason: string | null;
-}
-
 export interface ImageGenerationConfig {
-  apiKey: {
+  provider: 'cloudflare';
+  accountId: {
     configured: boolean;
-    source: 'ui' | 'env' | 'default' | 'none';
+    source: 'ui' | 'env' | 'none';
+    value: string;
+  };
+  apiToken: {
+    configured: boolean;
+    source: 'ui' | 'env' | 'none';
     masked: string;
   };
-  models: ImageModelState[];
-  defaultModels: string[];
+  model: string;
+  configured: boolean;
 }
 
 export interface ImageGenerationPatch {
-  apiKey?: string;
-  clearApiKey?: boolean;
-  models?: Array<{ id: string; enabled: boolean }>;
-  resetExhausted?: boolean;
-  resetModels?: boolean;
+  accountId?: string;
+  apiToken?: string;
+  clearCredentials?: boolean;
 }
 
 export interface GenerateImagesResult {

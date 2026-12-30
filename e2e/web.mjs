@@ -792,38 +792,36 @@ export async function runWebTests(options = {}) {
     );
 
     // ---------------------------------------------------------------------
-    // Image generation: markers, API key and model settings, exhaustion
-    // fallback to the next model, and a partial failure that keeps its marker.
-    // The mock Gemini server fails gemini-3.1-flash-image with a quota error
-    // and blocks prompts containing "unsafe".
+    // Image generation: markers, Cloudflare Workers AI credentials, and a
+    // partial failure that keeps its marker. The mock Cloudflare server
+    // blocks prompts containing "unsafe".
     // ---------------------------------------------------------------------
     const inspector = page.locator('.inspector');
-    await inspector.locator('.image-key-input').waitFor();
-    const defaultImageModels = [
-      'gemini-3.1-flash-image',
-      'gemini-2.5-flash-image',
-      'gemini-3.1-flash-lite-image',
-    ];
+    await inspector.locator('.image-key-input').first().waitFor();
     const initialImageConfig = (await api(baseUrl, '/api/image-generation/config')).json.config;
-    assert.equal(initialImageConfig.apiKey.configured, false);
-    assert.deepEqual(initialImageConfig.models.map((model) => model.id), defaultImageModels);
-    assert.deepEqual(
-      await inspector.locator('.image-model-id').allInnerTexts(),
-      defaultImageModels,
-      'image models should start in quality-first order',
-    );
-    assert.match(await inspector.locator('.image-key-status').first().innerText(), /not configured/);
+    assert.equal(initialImageConfig.provider, 'cloudflare');
+    assert.equal(initialImageConfig.accountId.configured, false);
+    assert.equal(initialImageConfig.apiToken.configured, false);
+    assert.equal(initialImageConfig.configured, false);
+    assert.equal(initialImageConfig.model, '@cf/black-forest-labs/flux-1-schnell');
+    assert.match(await inspector.locator('.image-key-status').first().innerText(), /Not configured/);
 
-    await inspector.locator('.image-key-input').fill('e2e-key-1234');
-    await inspector.getByRole('button', { name: 'Save key' }).click();
+    await inspector.getByLabel('Cloudflare account ID').fill('e2e-account');
+    await inspector.getByLabel('Cloudflare API token').fill('e2e-token-1234');
+    await inspector.getByRole('button', { name: 'Save credentials' }).click();
     await page.waitForFunction(() =>
-      document.querySelector('.image-key-status.is-ready')?.textContent?.includes('••••1234'),
+      document.querySelector('.image-key-status.is-ready')?.textContent?.includes('Ready'),
     );
-    assert.equal(await inspector.locator('.image-key-input').inputValue(), '');
-    assert.doesNotMatch(await inspector.innerText(), /e2e-key-1234/);
+    assert.equal(await inspector.getByLabel('Cloudflare account ID').inputValue(), '');
+    assert.equal(await inspector.getByLabel('Cloudflare API token').inputValue(), '');
+    assert.doesNotMatch(await inspector.innerText(), /e2e-token-1234/);
     const savedKeyConfig = await api(baseUrl, '/api/image-generation/config');
-    assert.equal(savedKeyConfig.json.config.apiKey.source, 'ui');
-    assert.equal(JSON.stringify(savedKeyConfig.json).includes('e2e-key-1234'), false, 'the server must not return the full key');
+    assert.equal(savedKeyConfig.json.config.accountId.source, 'ui');
+    assert.equal(savedKeyConfig.json.config.accountId.value, 'e2e-account');
+    assert.equal(savedKeyConfig.json.config.apiToken.source, 'ui');
+    assert.equal(savedKeyConfig.json.config.apiToken.masked, '••••1234');
+    assert.equal(savedKeyConfig.json.config.configured, true);
+    assert.equal(JSON.stringify(savedKeyConfig.json).includes('e2e-token-1234'), false, 'the server must not return the full token');
 
     const imageCountBefore = await page.locator('.image-block').count();
     await page.locator('.ProseMirror').focus();
@@ -866,53 +864,17 @@ export async function runWebTests(options = {}) {
     const generatedText = JSON.stringify(generatedArticle.content);
     assert.match(generatedText, /"text":"end\."/);
     assert.match(generatedText, /Blocked scene: \(\{\[ an unsafe scene \]\}\) stays\./);
-
-    await page.waitForSelector('.image-model-row.is-exhausted');
-    const exhaustedRow = inspector.locator('.image-model-row.is-exhausted');
-    assert.equal(await exhaustedRow.count(), 1, 'only the quota-exhausted model should be marked');
-    assert.match(await exhaustedRow.innerText(), /gemini-3\.1-flash-image/);
-    assert.match(await exhaustedRow.innerText(), /Exhausted/);
-    assert.match(await exhaustedRow.innerText(), /Quota exceeded/);
-    const afterGenerationConfig = (await api(baseUrl, '/api/image-generation/config')).json.config;
-    assert.equal(afterGenerationConfig.models[0].exhausted, true);
-    assert.match(afterGenerationConfig.models[0].exhaustedReason, /Quota exceeded/);
-    assert.equal(afterGenerationConfig.models[1].exhausted, false);
     await page.screenshot({ path: path.join(outDir, 'web-12-image-generation.png') });
 
-    await inspector.getByRole('button', { name: 'Reset exhausted' }).click();
-    await page.waitForFunction(() => !document.querySelector('.image-model-row.is-exhausted'));
-    const resetImageConfig = (await api(baseUrl, '/api/image-generation/config')).json.config;
-    assert.ok(resetImageConfig.models.every((model) => !model.exhausted));
-
-    // Reorder, disable a model, save, then restore defaults from the panel.
-    await inspector.getByRole('button', { name: 'Move gemini-3.1-flash-lite-image up' }).click();
-    await inspector.getByRole('button', { name: 'Move gemini-3.1-flash-lite-image up' }).click();
-    assert.deepEqual(await inspector.locator('.image-model-id').allInnerTexts(), [
-      'gemini-3.1-flash-lite-image',
-      'gemini-3.1-flash-image',
-      'gemini-2.5-flash-image',
-    ]);
-    await inspector.getByLabel('Enable gemini-3.1-flash-lite-image').uncheck();
-    await inspector.getByRole('button', { name: 'Save model settings' }).click();
-    await page.waitForFunction(() => document.querySelector('.image-panel-notice')?.textContent?.includes('Model order saved'));
-    const customImageConfig = (await api(baseUrl, '/api/image-generation/config')).json.config;
-    assert.deepEqual(
-      customImageConfig.models.map((model) => [model.id, model.enabled]),
-      [
-        ['gemini-3.1-flash-lite-image', false],
-        ['gemini-3.1-flash-image', true],
-        ['gemini-2.5-flash-image', true],
-      ],
-    );
-
-    await inspector.getByRole('button', { name: 'Restore defaults' }).click();
+    await inspector.getByRole('button', { name: 'Clear saved credentials' }).click();
     await page.waitForFunction(() =>
-      document.querySelector('.image-panel-notice')?.textContent?.includes('Default model order restored'),
+      document.querySelector('.image-panel-notice')?.textContent?.includes('Saved credentials removed'),
     );
-    const restoredImageConfig = (await api(baseUrl, '/api/image-generation/config')).json.config;
-    assert.deepEqual(restoredImageConfig.models.map((model) => model.id), defaultImageModels);
-    assert.ok(restoredImageConfig.models.every((model) => model.enabled && !model.exhausted));
-    assert.deepEqual(await inspector.locator('.image-model-id').allInnerTexts(), defaultImageModels);
+    const clearedImageConfig = (await api(baseUrl, '/api/image-generation/config')).json.config;
+    assert.equal(clearedImageConfig.accountId.configured, false);
+    assert.equal(clearedImageConfig.apiToken.configured, false);
+    assert.equal(clearedImageConfig.configured, false);
+    assert.match(await inspector.locator('.image-key-status').first().innerText(), /Not configured/);
 
     // ---------------------------------------------------------------------
     // Mobile layout: no horizontal overflow, drawers for drafts and details.

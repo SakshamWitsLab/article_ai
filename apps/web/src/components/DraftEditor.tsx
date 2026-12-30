@@ -710,7 +710,7 @@ export function DraftEditor({
 
             <p className="editor-footnote">
               {generatingImages
-                ? `Generating ${generatingImages.total} ${generatingImages.total === 1 ? 'image' : 'images'} with Gemini…`
+                ? `Generating ${generatingImages.total} ${generatingImages.total === 1 ? 'image' : 'images'} with FLUX…`
                 : uploading > 0
                   ? `Uploading ${uploading} ${uploading === 1 ? 'image' : 'images'}…`
                   : 'Drafts save automatically to this computer.'}

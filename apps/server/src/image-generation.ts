@@ -1,63 +1,37 @@
+import { randomInt } from 'node:crypto';
 import sharp from 'sharp';
 import type { AssetRecord, Store } from './store.ts';
 
-/**
- * Quality-first fallback order. The IDs are exactly the Gemini image models
- * Stet supports; users can reorder or disable them in the image settings panel.
- */
-export const AVAILABLE_IMAGE_MODELS = [
-  'gemini-3.1-flash-image',
-  'gemini-2.5-flash-image',
-  'gemini-3.1-flash-lite-image',
-] as const;
+export const CLOUDFLARE_PROVIDER = 'cloudflare';
+export const CLOUDFLARE_IMAGE_MODEL = '@cf/black-forest-labs/flux-1-schnell';
 
-export type ImageModelId = (typeof AVAILABLE_IMAGE_MODELS)[number];
-
-const DEFAULT_MODEL_ORDER: string[] = [...AVAILABLE_IMAGE_MODELS];
-
-/**
- * Built-in fallback key. It is used only when neither the UI override nor
- * STET_GEMINI_API_KEY / GEMINI_API_KEY is configured. Paste a default key here
- * to ship one with the codebase, or leave empty and set it in the UI.
- */
-export const DEFAULT_GEMINI_API_KEY = '';
-
-const API_KEY_SETTING = 'image_generation.api_key';
-const MODELS_SETTING = 'image_generation.models';
-const DEFAULT_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+const ACCOUNT_SETTING = 'image_generation.cloudflare_account_id';
+const TOKEN_SETTING = 'image_generation.cloudflare_api_token';
+const DEFAULT_API_BASE = 'https://api.cloudflare.com/client/v4';
 const REQUEST_TIMEOUT_MS = 120_000;
 
-export type ApiKeySource = 'ui' | 'env' | 'default' | 'none';
-
-export interface ImageModelState {
-  id: string;
-  enabled: boolean;
-  exhausted: boolean;
-  exhaustedAt: string | null;
-  exhaustedReason: string | null;
-}
+export type CredentialSource = 'ui' | 'env' | 'none';
 
 export interface PublicImageConfig {
-  apiKey: {
+  provider: typeof CLOUDFLARE_PROVIDER;
+  accountId: {
     configured: boolean;
-    source: ApiKeySource;
+    source: CredentialSource;
+    value: string;
+  };
+  apiToken: {
+    configured: boolean;
+    source: CredentialSource;
     masked: string;
   };
-  models: ImageModelState[];
-  defaultModels: string[];
-}
-
-export interface ImageModelPatch {
-  id: string;
-  enabled: boolean;
+  model: string;
+  configured: boolean;
 }
 
 export interface ImageConfigPatch {
-  apiKey?: string;
-  clearApiKey?: boolean;
-  models?: ImageModelPatch[];
-  resetExhausted?: boolean;
-  resetModels?: boolean;
+  accountId?: string;
+  apiToken?: string;
+  clearCredentials?: boolean;
 }
 
 export type ImageFailureKind = 'exhausted' | 'auth' | 'prompt' | 'transient' | 'invalid' | 'config';
@@ -82,16 +56,14 @@ export class ImageConfigError extends Error {
 export interface ImageGenerationDeps {
   /** Injectable for tests. Defaults to global fetch. */
   fetchImpl?: typeof fetch;
-  /** Override the Gemini API root, e.g. http://127.0.0.1:9999/v1beta in tests. */
+  /** Override the Cloudflare API base URL, e.g. http://127.0.0.1:9999 in tests. */
   apiBase?: string;
   timeoutMs?: number;
   /** Injectable environment, mainly for tests. */
   env?: NodeJS.ProcessEnv;
-  builtInApiKey?: string;
-  now?: () => Date;
 }
 
-export type GeminiImageResponse =
+export type CloudflareImageResponse =
   | { ok: true; buffer: Buffer; mime: string }
   | { ok: false; kind: Exclude<ImageFailureKind, 'config'>; error: string; status?: number };
 
@@ -101,62 +73,76 @@ function maskKey(key: string): string {
   return `••••${key.slice(-4)}`;
 }
 
-function defaultModels(): ImageModelState[] {
-  return DEFAULT_MODEL_ORDER.map((id) => ({
-    id,
-    enabled: true,
-    exhausted: false,
-    exhaustedAt: null,
-    exhaustedReason: null,
-  }));
-}
-
 function cleanReason(reason: string): string {
   return reason.replace(/\s+/g, ' ').trim().slice(0, 300);
 }
 
-function classifyGeminiFailure(status: number | null, statusLabel: string, message: string): Exclude<ImageFailureKind, 'config'> {
-  const haystack = `${statusLabel} ${message}`;
-  if (
-    status === 401 ||
-    /API_KEY_INVALID|API key not valid|API key expired|invalid api key/i.test(haystack)
-  ) {
-    return 'auth';
-  }
+function classifyFailure(status: number | null, message: string): Exclude<ImageFailureKind, 'config'> {
+  if (status === 401 || /invalid api token|unauthori[sz]ed|authentication|10000/i.test(message)) return 'auth';
+  if (status === 403 || /permission|forbidden|10001/i.test(message)) return 'auth';
   if (
     status === 429 ||
-    /RESOURCE_EXHAUSTED|quota|rate.?limit|exhausted|too many requests|billing|limit (?:has been )?reached/i.test(haystack)
+    /neuron|daily|quota|rate.?limit|too many requests|limit (?:has been )?reached|exceeded/i.test(message)
   ) {
     return 'exhausted';
   }
-  if (
-    status === 404 ||
-    /model.*(?:not found|not supported|does not exist|unavailable|not available)|is not found|not supported for (?:generateContent|this model)|unsupported model/i.test(haystack)
-  ) {
-    return 'exhausted';
-  }
-  if (status === 403 || /PERMISSION_DENIED|UNAUTHENTICATED/i.test(haystack)) return 'auth';
   if (status !== null && status >= 500) return 'transient';
-  if (/SAFETY|PROHIBITED_CONTENT|BLOCKED|policy/i.test(haystack)) return 'prompt';
+  if (/SAFETY|PROHIBITED_CONTENT|BLOCKED|policy|unsafe|nsfw|sensitive/i.test(message)) return 'prompt';
   return 'prompt';
 }
 
+function parseErrorMessage(status: number, raw: string, response: Response): string {
+  if (raw) {
+    try {
+      const data = JSON.parse(raw);
+      const errors: any[] = Array.isArray(data?.errors) ? data.errors : [];
+      const joined = errors
+        .map((error) => (typeof error === 'string' ? error : error?.message))
+        .filter((message): message is string => typeof message === 'string' && message.trim().length > 0)
+        .join('; ');
+      if (joined) return cleanReason(joined);
+      if (typeof data?.error === 'string') return cleanReason(data.error);
+      if (typeof data?.error?.message === 'string') return cleanReason(data.error.message);
+      if (typeof data?.message === 'string') return cleanReason(data.message);
+    } catch {
+      // Not JSON.
+    }
+  }
+  return cleanReason(raw) || cleanReason(response.statusText) || `Request failed (${status}).`;
+}
+
+function decodeImage(data: any): { buffer: Buffer; mime: string } | null {
+  const raw = data?.result?.image ?? data?.image ?? data?.result?.images?.[0];
+  if (typeof raw !== 'string' || !raw) return null;
+  const dataUri = /^data:(image\/[a-z0-9.+-]+);base64,(.*)$/i.exec(raw);
+  const mime = dataUri?.[1] ?? 'image/jpeg';
+  const base64 = dataUri?.[2] ?? raw;
+  try {
+    const buffer = Buffer.from(base64, 'base64');
+    if (buffer.byteLength === 0) return null;
+    return { buffer, mime };
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Ask one Gemini image model for a single image using generateContent.
- * Exhaustion-quota and missing-model responses are classified separately so
- * the caller can permanently skip that model and fall through to the next.
+ * Ask Cloudflare Workers AI for a single FLUX.1 [schnell] image.
+ * Uses the REST endpoint with the account ID and an API token.
  */
-export async function requestGeminiImage(input: {
-  model: string;
+export async function requestCloudflareImage(input: {
+  accountId: string;
+  apiToken: string;
   prompt: string;
-  apiKey: string;
-  fetchImpl?: typeof fetch;
+  model?: string;
   apiBase?: string;
+  fetchImpl?: typeof fetch;
   timeoutMs?: number;
-}): Promise<GeminiImageResponse> {
+}): Promise<CloudflareImageResponse> {
   const fetchImpl = input.fetchImpl ?? fetch;
-  const apiBase = (input.apiBase ?? process.env.STET_GEMINI_API_BASE ?? DEFAULT_API_BASE).replace(/\/+$/, '');
-  const url = `${apiBase}/models/${encodeURIComponent(input.model)}:generateContent`;
+  const apiBase = (input.apiBase ?? DEFAULT_API_BASE).replace(/\/+$/, '');
+  const model = input.model ?? CLOUDFLARE_IMAGE_MODEL;
+  const url = `${apiBase}/accounts/${encodeURIComponent(input.accountId)}/ai/run/${model}`;
   const timeoutMs = input.timeoutMs ?? REQUEST_TIMEOUT_MS;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -167,11 +153,12 @@ export async function requestGeminiImage(input: {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-goog-api-key': input.apiKey,
+        Authorization: `Bearer ${input.apiToken}`,
       },
       body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: input.prompt }] }],
-        generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
+        prompt: input.prompt.slice(0, 2048),
+        steps: 4,
+        seed: randomInt(1, 2_147_483_647),
       }),
       signal: controller.signal,
     });
@@ -187,74 +174,46 @@ export async function requestGeminiImage(input: {
   }
   clearTimeout(timer);
 
-  const raw = await response.text().catch(() => '');
-  let data: any = null;
-  if (raw) {
-    try {
-      data = JSON.parse(raw);
-    } catch {
-      data = null;
-    }
-  }
-
+  const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
   if (!response.ok) {
-    const apiError = data && typeof data === 'object' ? data.error : null;
-    const message =
-      cleanReason(String(apiError?.message ?? raw ?? response.statusText ?? '')) || `Request failed (${response.status}).`;
-    const statusLabel = [apiError?.status, response.statusText].filter(Boolean).join(' ');
+    const raw = await response.text().catch(() => '');
+    const message = parseErrorMessage(response.status, raw, response);
     return {
       ok: false,
-      kind: classifyGeminiFailure(response.status, statusLabel, message),
+      kind: classifyFailure(response.status, message),
       error: message,
       status: response.status,
     };
   }
 
+  if (contentType.startsWith('image/')) {
+    try {
+      const buffer = Buffer.from(await response.arrayBuffer());
+      if (buffer.byteLength === 0) return { ok: false, kind: 'invalid', error: 'The model returned an empty image.' };
+      return { ok: true, buffer, mime: contentType.split(';')[0]!.trim() };
+    } catch {
+      return { ok: false, kind: 'invalid', error: 'The model returned an unreadable image.' };
+    }
+  }
+
+  let data: any = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
   if (!data || typeof data !== 'object') {
     return { ok: false, kind: 'invalid', error: 'The model returned an unreadable response.' };
   }
-  const blockReason = data.promptFeedback?.blockReason;
-  if (blockReason) {
-    return { ok: false, kind: 'prompt', error: `The prompt was blocked (${String(blockReason)}).` };
+  if (data.success === false) {
+    const message = parseErrorMessage(response.status, JSON.stringify(data), response);
+    return { ok: false, kind: classifyFailure(null, message), error: message, status: response.status };
   }
-
-  const candidates: any[] = Array.isArray(data.candidates) ? data.candidates : [];
-  let finishReason: string | null = null;
-  let image: { data: string; mime: string } | null = null;
-  for (const candidate of candidates) {
-    if (!finishReason && typeof candidate?.finishReason === 'string') finishReason = candidate.finishReason;
-    const parts: any[] = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
-    for (const part of parts) {
-      // Interim "thought" images are not the final generated picture.
-      if (part?.thought === true) continue;
-      const inline = part?.inlineData ?? part?.inline_data;
-      if (!inline || typeof inline.data !== 'string' || !inline.data) continue;
-      const mime = String(inline.mimeType ?? inline.mime_type ?? '').toLowerCase();
-      if (!mime.startsWith('image/')) continue;
-      image = { data: inline.data, mime };
-      break;
-    }
-    if (image) break;
+  const decoded = decodeImage(data);
+  if (!decoded) {
+    return { ok: false, kind: 'invalid', error: 'The model returned no image.' };
   }
-
-  if (!image) {
-    if (finishReason && /SAFETY|PROHIBITED|BLOCK|RECITATION|SPII/i.test(finishReason)) {
-      return { ok: false, kind: 'prompt', error: `The model refused the prompt (${finishReason}).` };
-    }
-    return {
-      ok: false,
-      kind: 'invalid',
-      error: finishReason ? `The model returned no image (${finishReason}).` : 'The model returned no image.',
-    };
-  }
-
-  try {
-    const buffer = Buffer.from(image.data, 'base64');
-    if (buffer.byteLength === 0) throw new Error('empty image data');
-    return { ok: true, buffer, mime: image.mime };
-  } catch {
-    return { ok: false, kind: 'invalid', error: 'The model returned an unreadable image.' };
-  }
+  return { ok: true, buffer: decoded.buffer, mime: decoded.mime };
 }
 
 function slugify(value: string): string {
@@ -273,140 +232,74 @@ export class ImageGeneration {
     this.deps = deps;
   }
 
-  private now(): Date {
-    return this.deps.now ? this.deps.now() : new Date();
-  }
-
   private getEnv(): NodeJS.ProcessEnv {
     return this.deps.env ?? process.env;
   }
 
   private getApiBase(): string | undefined {
     if (this.deps.apiBase) return this.deps.apiBase;
-    return this.getEnv().STET_GEMINI_API_BASE;
+    return this.getEnv().STET_CLOUDFLARE_API_BASE || this.getEnv().CLOUDFLARE_API_BASE;
   }
 
-  private getBuiltInApiKey(): string {
-    return this.deps.builtInApiKey ?? DEFAULT_GEMINI_API_KEY;
+  resolveCredentials(): {
+    accountId: string;
+    accountIdSource: CredentialSource;
+    apiToken: string;
+    apiTokenSource: CredentialSource;
+  } {
+    const uiAccount = this.store.getSetting(ACCOUNT_SETTING)?.trim() ?? '';
+    const envAccount = (this.getEnv().CLOUDFLARE_ACCOUNT_ID || this.getEnv().CF_ACCOUNT_ID || '').trim();
+    const accountId = uiAccount || envAccount;
+    const accountIdSource: CredentialSource = uiAccount ? 'ui' : envAccount ? 'env' : 'none';
+
+    const uiToken = this.store.getSetting(TOKEN_SETTING)?.trim() ?? '';
+    const envToken = (this.getEnv().CLOUDFLARE_API_TOKEN || this.getEnv().CF_API_TOKEN || '').trim();
+    const apiToken = uiToken || envToken;
+    const apiTokenSource: CredentialSource = uiToken ? 'ui' : envToken ? 'env' : 'none';
+
+    return { accountId, accountIdSource, apiToken, apiTokenSource };
   }
 
-  resolveApiKey(): { key: string; source: ApiKeySource } {
-    const override = this.store.getSetting(API_KEY_SETTING)?.trim();
-    if (override) return { key: override, source: 'ui' };
-    const env = this.getEnv();
-    const envKey = (env.STET_GEMINI_API_KEY || env.GEMINI_API_KEY || '').trim();
-    if (envKey) return { key: envKey, source: 'env' };
-    const builtIn = this.getBuiltInApiKey().trim();
-    if (builtIn) return { key: builtIn, source: 'default' };
-    return { key: '', source: 'none' };
-  }
-
-  loadModels(): ImageModelState[] {
-    const raw = this.store.getSetting(MODELS_SETTING);
-    let parsed: unknown = null;
-    if (raw) {
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        parsed = null;
-      }
-    }
-    const out: ImageModelState[] = [];
-    const seen = new Set<string>();
-    if (Array.isArray(parsed)) {
-      for (const entry of parsed) {
-        if (!entry || typeof entry !== 'object') continue;
-        const id = String((entry as { id?: unknown }).id ?? '');
-        if (!DEFAULT_MODEL_ORDER.includes(id) || seen.has(id)) continue;
-        const item = entry as Partial<ImageModelState>;
-        seen.add(id);
-        out.push({
-          id,
-          enabled: item.enabled !== false,
-          exhausted: item.exhausted === true,
-          exhaustedAt: typeof item.exhaustedAt === 'string' ? item.exhaustedAt : null,
-          exhaustedReason: typeof item.exhaustedReason === 'string' ? item.exhaustedReason : null,
-        });
-      }
-    }
-    for (const id of DEFAULT_MODEL_ORDER) {
-      if (seen.has(id)) continue;
-      out.push({ id, enabled: true, exhausted: false, exhaustedAt: null, exhaustedReason: null });
-    }
-    return out;
-  }
-
-  private saveModels(models: ImageModelState[]): void {
-    this.store.setSetting(MODELS_SETTING, JSON.stringify(models));
-  }
-
-  getEligibleModels(): ImageModelState[] {
-    return this.loadModels().filter((model) => model.enabled && !model.exhausted);
+  isConfigured(): boolean {
+    const { accountId, apiToken } = this.resolveCredentials();
+    return Boolean(accountId && apiToken);
   }
 
   getPublicConfig(): PublicImageConfig {
-    const { key, source } = this.resolveApiKey();
+    const { accountId, accountIdSource, apiToken, apiTokenSource } = this.resolveCredentials();
     return {
-      apiKey: {
-        configured: Boolean(key),
-        source,
-        masked: maskKey(key),
+      provider: CLOUDFLARE_PROVIDER,
+      accountId: {
+        configured: Boolean(accountId),
+        source: accountIdSource,
+        value: accountId,
       },
-      models: this.loadModels(),
-      defaultModels: [...DEFAULT_MODEL_ORDER],
+      apiToken: {
+        configured: Boolean(apiToken),
+        source: apiTokenSource,
+        masked: maskKey(apiToken),
+      },
+      model: CLOUDFLARE_IMAGE_MODEL,
+      configured: Boolean(accountId && apiToken),
     };
   }
 
   updateConfig(patch: ImageConfigPatch): PublicImageConfig {
-    if (patch.clearApiKey) this.store.deleteSetting(API_KEY_SETTING);
-    if (typeof patch.apiKey === 'string') {
-      const key = patch.apiKey.trim();
-      if (key) this.store.setSetting(API_KEY_SETTING, key);
+    if (patch.clearCredentials) {
+      this.store.deleteSetting(ACCOUNT_SETTING);
+      this.store.deleteSetting(TOKEN_SETTING);
     }
-
-    let models = this.loadModels();
-    if (patch.resetModels) {
-      models = defaultModels();
-    } else {
-      if (patch.resetExhausted) {
-        models = models.map((model) => ({ ...model, exhausted: false, exhaustedAt: null, exhaustedReason: null }));
-      }
-      if (patch.models) {
-        const ids = patch.models.map((model) => model.id);
-        const unique = new Set(ids);
-        if (
-          ids.length !== DEFAULT_MODEL_ORDER.length ||
-          unique.size !== ids.length ||
-          ids.some((id) => !DEFAULT_MODEL_ORDER.includes(id))
-        ) {
-          throw new ImageConfigError('Select each available image model exactly once.');
-        }
-        if (!patch.models.some((model) => model.enabled)) {
-          throw new ImageConfigError('Keep at least one image model enabled.');
-        }
-        const previous = new Map(models.map((model) => [model.id, model]));
-        models = patch.models.map((model) => ({
-          ...(previous.get(model.id) as ImageModelState),
-          enabled: model.enabled,
-        }));
-      }
+    if (typeof patch.accountId === 'string') {
+      const accountId = patch.accountId.trim();
+      if (accountId.length > 200) throw new ImageConfigError('The Cloudflare account ID is too long.');
+      if (accountId) this.store.setSetting(ACCOUNT_SETTING, accountId);
     }
-    this.saveModels(models);
+    if (typeof patch.apiToken === 'string') {
+      const token = patch.apiToken.trim();
+      if (token.length > 400) throw new ImageConfigError('The Cloudflare API token is too long.');
+      if (token) this.store.setSetting(TOKEN_SETTING, token);
+    }
     return this.getPublicConfig();
-  }
-
-  private markExhausted(modelId: string, reason: string): void {
-    const models = this.loadModels().map((model) =>
-      model.id === modelId
-        ? {
-            ...model,
-            exhausted: true,
-            exhaustedAt: this.now().toISOString(),
-            exhaustedReason: cleanReason(reason) || 'The model reported that it is exhausted.',
-          }
-        : model,
-    );
-    this.saveModels(models);
   }
 
   private async storeGeneratedImage(
@@ -442,72 +335,36 @@ export class ImageGeneration {
   }
 
   async generateImage(prompt: string): Promise<GenerateImageResult> {
-    const { key } = this.resolveApiKey();
-    if (!key) {
+    const { accountId, apiToken } = this.resolveCredentials();
+    if (!accountId || !apiToken) {
       return {
         ok: false,
         kind: 'config',
-        error: 'No Gemini API key is configured. Add one in Image generation settings.',
-        attempts: [],
-      };
-    }
-    const eligible = this.getEligibleModels();
-    if (eligible.length === 0) {
-      return {
-        ok: false,
-        kind: 'config',
-        error: 'All image models are disabled or marked exhausted. Enable one or reset exhausted models in settings.',
+        error: 'Cloudflare Workers AI is not configured. Add your Account ID and API Token in Image generation settings or .env.',
         attempts: [],
       };
     }
 
     const attempts: ModelAttempt[] = [];
-    for (const model of eligible) {
-      const result = await requestGeminiImage({
-        model: model.id,
-        prompt,
-        apiKey: key,
-        fetchImpl: this.deps.fetchImpl,
-        apiBase: this.getApiBase(),
-        timeoutMs: this.deps.timeoutMs,
-      });
-
-      if (result.ok) {
-        const stored = await this.storeGeneratedImage(prompt, result.buffer);
-        if (stored.ok) {
-          return { ok: true, asset: stored.asset, model: model.id, attempts };
-        }
-        attempts.push({ model: model.id, kind: 'invalid', error: stored.error });
-        continue;
-      }
-
-      attempts.push({ model: model.id, kind: result.kind, error: result.error });
-      if (result.kind === 'exhausted') {
-        this.markExhausted(model.id, result.error);
-        continue;
-      }
-      if (result.kind === 'auth' || result.kind === 'prompt') {
-        return { ok: false, kind: result.kind, error: result.error, attempts };
-      }
-      // Transient or malformed output: try the next model without marking this
-      // one as exhausted.
+    const result = await requestCloudflareImage({
+      accountId,
+      apiToken,
+      prompt,
+      model: CLOUDFLARE_IMAGE_MODEL,
+      apiBase: this.getApiBase(),
+      fetchImpl: this.deps.fetchImpl,
+      timeoutMs: this.deps.timeoutMs,
+    });
+    if (!result.ok) {
+      attempts.push({ model: CLOUDFLARE_IMAGE_MODEL, kind: result.kind, error: result.error });
+      return { ok: false, kind: result.kind, error: result.error, attempts };
     }
 
-    const allExhausted = attempts.length > 0 && attempts.every((attempt) => attempt.kind === 'exhausted');
-    if (allExhausted) {
-      return {
-        ok: false,
-        kind: 'exhausted',
-        error: 'All enabled image models are exhausted. Reset exhausted models or add another enabled model in settings.',
-        attempts,
-      };
+    const stored = await this.storeGeneratedImage(prompt, result.buffer);
+    if (!stored.ok) {
+      attempts.push({ model: CLOUDFLARE_IMAGE_MODEL, kind: 'invalid', error: stored.error });
+      return { ok: false, kind: 'invalid', error: stored.error, attempts };
     }
-    const last = attempts[attempts.length - 1];
-    return {
-      ok: false,
-      kind: last?.kind ?? 'invalid',
-      error: last?.error ?? 'Image generation failed.',
-      attempts,
-    };
+    return { ok: true, asset: stored.asset, model: CLOUDFLARE_IMAGE_MODEL, attempts };
   }
 }

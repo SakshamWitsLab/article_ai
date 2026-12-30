@@ -6,7 +6,7 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { createApp } from './app.ts';
 import { FormulaRenderer } from './formulas.ts';
-import { AVAILABLE_IMAGE_MODELS, ImageGeneration } from './image-generation.ts';
+import { CLOUDFLARE_IMAGE_MODEL, ImageGeneration } from './image-generation.ts';
 import { Store } from './store.ts';
 
 const jsonHeaders = { 'Content-Type': 'application/json' };
@@ -21,58 +21,53 @@ async function samplePng(): Promise<Buffer> {
 
 function imageResponse(buffer: Buffer): Response {
   return new Response(
-    JSON.stringify({
-      candidates: [
-        {
-          content: {
-            parts: [{ inlineData: { mimeType: 'image/png', data: buffer.toString('base64') } }],
-          },
-        },
-      ],
-    }),
+    JSON.stringify({ success: true, result: { image: buffer.toString('base64') } }),
     { status: 200, headers: { 'Content-Type': 'application/json' } },
   );
 }
 
-function geminiError(status: number, statusLabel: string, message: string): Response {
-  return new Response(JSON.stringify({ error: { code: status, status: statusLabel, message } }), {
+function cloudflareError(status: number, message: string): Response {
+  return new Response(JSON.stringify({ success: false, errors: [{ code: 1000, message }] }), {
     status,
     headers: { 'Content-Type': 'application/json' },
   });
 }
 
 interface CallRecord {
+  accountId: string;
   model: string;
   prompt: string;
-  apiKey: string | null;
+  apiToken: string | null;
   body: any;
 }
 
 type Responder = (call: CallRecord) => Response | Promise<Response>;
 
-async function setup(env: NodeJS.ProcessEnv = {}, builtInApiKey = '') {
+async function setup(env: NodeJS.ProcessEnv = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stet-image-test-'));
   const store = new Store(dir);
   const formulas = new FormulaRenderer(store.generatedDir);
   const calls: CallRecord[] = [];
   let responder: Responder = () => {
-    throw new Error('No Gemini responder configured for this test.');
+    throw new Error('No Cloudflare responder configured for this test.');
   };
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    const model = /\/models\/([^:]+):generateContent/.exec(url)?.[1] ?? '';
-    const body = JSON.parse(String(init?.body ?? '{}'));
+    const match = /\/accounts\/([^/]+)\/ai\/run\/(.+)$/.exec(new URL(url).pathname);
     const headers = new Headers(init?.headers);
+    const auth = headers.get('authorization') ?? '';
+    const body = JSON.parse(String(init?.body ?? '{}'));
     const record: CallRecord = {
-      model,
-      prompt: body?.contents?.[0]?.parts?.[0]?.text ?? '',
-      apiKey: headers.get('x-goog-api-key'),
+      accountId: match?.[1] ? decodeURIComponent(match[1]) : '',
+      model: match?.[2] ? decodeURIComponent(match[2]) : '',
+      prompt: body?.prompt ?? '',
+      apiToken: auth.startsWith('Bearer ') ? auth.slice(7) : null,
       body,
     };
     calls.push(record);
     return responder(record);
   }) as typeof fetch;
-  const imageGeneration = new ImageGeneration(store, { fetchImpl, env, builtInApiKey });
+  const imageGeneration = new ImageGeneration(store, { fetchImpl, env });
   const app = createApp({ store, formulas, imageGeneration });
   return {
     dir,
@@ -110,112 +105,72 @@ async function cleanup(ctx: Awaited<ReturnType<typeof setup>>) {
   fs.rmSync(ctx.dir, { recursive: true, force: true });
 }
 
-test('image settings default to quality-first order and keep the API key private', async () => {
-  const ctx = await setup({ STET_GEMINI_API_KEY: 'env-key-1234' }, '');
+test('Cloudflare credentials default to unconfigured and stay private', async () => {
+  const emptyCtx = await setup({});
+  try {
+    const config = emptyCtx.imageGeneration.getPublicConfig();
+    assert.equal(config.provider, 'cloudflare');
+    assert.equal(config.accountId.configured, false);
+    assert.equal(config.accountId.source, 'none');
+    assert.equal(config.apiToken.configured, false);
+    assert.equal(config.apiToken.source, 'none');
+    assert.equal(config.configured, false);
+    assert.equal(config.model, CLOUDFLARE_IMAGE_MODEL);
+  } finally {
+    await cleanup(emptyCtx);
+  }
+
+  const ctx = await setup({ CLOUDFLARE_ACCOUNT_ID: 'env-account', CLOUDFLARE_API_TOKEN: 'env-token-1234' });
   const { app } = ctx;
   try {
     const initial = await jsonRequest(app, '/api/image-generation/config');
     assert.equal(initial.response.status, 200);
-    assert.deepEqual(
-      initial.json.config.models.map((model: any) => model.id),
-      [...AVAILABLE_IMAGE_MODELS],
-    );
-    assert.ok(initial.json.config.models.every((model: any) => model.enabled && !model.exhausted));
-    assert.equal(initial.json.config.apiKey.configured, true);
-    assert.equal(initial.json.config.apiKey.source, 'env');
-    assert.equal(initial.json.config.apiKey.masked, '••••1234');
-    assert.equal(JSON.stringify(initial.json).includes('env-key-1234'), false);
+    assert.equal(initial.json.config.configured, true);
+    assert.equal(initial.json.config.accountId.source, 'env');
+    assert.equal(initial.json.config.accountId.value, 'env-account');
+    assert.equal(initial.json.config.apiToken.source, 'env');
+    assert.equal(initial.json.config.apiToken.masked, '••••1234');
+    assert.equal(JSON.stringify(initial.json).includes('env-token-1234'), false);
 
-    const customOrder = [AVAILABLE_IMAGE_MODELS[2], AVAILABLE_IMAGE_MODELS[0], AVAILABLE_IMAGE_MODELS[1]];
     const patched = await jsonRequest(app, '/api/image-generation/config', {
       method: 'PATCH',
       headers: jsonHeaders,
-      body: JSON.stringify({
-        apiKey: 'ui-key-9876',
-        models: customOrder.map((id, index) => ({ id, enabled: index !== 1 })),
-      }),
+      body: JSON.stringify({ accountId: 'ui-account', apiToken: 'ui-token-9876' }),
     });
     assert.equal(patched.response.status, 200);
-    assert.equal(patched.json.config.apiKey.source, 'ui');
-    assert.equal(patched.json.config.apiKey.masked, '••••9876');
-    assert.equal(JSON.stringify(patched.json).includes('ui-key-9876'), false);
-    assert.deepEqual(
-      patched.json.config.models.map((model: any) => [model.id, model.enabled]),
-      [
-        [customOrder[0], true],
-        [customOrder[1], false],
-        [customOrder[2], true],
-      ],
-    );
-
-    const incomplete = await jsonRequest(app, '/api/image-generation/config', {
-      method: 'PATCH',
-      headers: jsonHeaders,
-      body: JSON.stringify({ models: [{ id: AVAILABLE_IMAGE_MODELS[0], enabled: true }] }),
-    });
-    assert.equal(incomplete.response.status, 400);
-
-    const allDisabled = await jsonRequest(app, '/api/image-generation/config', {
-      method: 'PATCH',
-      headers: jsonHeaders,
-      body: JSON.stringify({ models: customOrder.map((id) => ({ id, enabled: false })) }),
-    });
-    assert.equal(allDisabled.response.status, 400);
-    assert.match(allDisabled.json.error, /at least one/i);
+    assert.equal(patched.json.config.accountId.source, 'ui');
+    assert.equal(patched.json.config.accountId.value, 'ui-account');
+    assert.equal(patched.json.config.apiToken.source, 'ui');
+    assert.equal(patched.json.config.apiToken.masked, '••••9876');
+    assert.equal(JSON.stringify(patched.json).includes('ui-token-9876'), false);
 
     const cleared = await jsonRequest(app, '/api/image-generation/config', {
       method: 'PATCH',
       headers: jsonHeaders,
-      body: JSON.stringify({ clearApiKey: true }),
+      body: JSON.stringify({ clearCredentials: true }),
     });
     assert.equal(cleared.response.status, 200);
-    assert.equal(cleared.json.config.apiKey.source, 'env');
-    assert.equal(cleared.json.config.apiKey.masked, '••••1234');
+    assert.equal(cleared.json.config.accountId.source, 'env');
+    assert.equal(cleared.json.config.apiToken.source, 'env');
+    assert.equal(cleared.json.config.apiToken.masked, '••••1234');
 
-    const reset = await jsonRequest(app, '/api/image-generation/config', {
+    const tooLong = await jsonRequest(app, '/api/image-generation/config', {
       method: 'PATCH',
       headers: jsonHeaders,
-      body: JSON.stringify({ resetModels: true }),
+      body: JSON.stringify({ apiToken: 'x'.repeat(401) }),
     });
-    assert.equal(reset.response.status, 200);
-    assert.deepEqual(
-      reset.json.config.models.map((model: any) => model.id),
-      [...AVAILABLE_IMAGE_MODELS],
-    );
-    assert.ok(reset.json.config.models.every((model: any) => model.enabled && !model.exhausted));
+    assert.equal(tooLong.response.status, 400);
   } finally {
     await cleanup(ctx);
   }
-
-  const builtInCtx = await setup({}, 'built-in-key-5566');
-  try {
-    const config = builtInCtx.imageGeneration.getPublicConfig();
-    assert.equal(config.apiKey.source, 'default');
-    assert.equal(config.apiKey.masked, '••••5566');
-  } finally {
-    await cleanup(builtInCtx);
-  }
-
-  const emptyCtx = await setup({}, '');
-  try {
-    const config = emptyCtx.imageGeneration.getPublicConfig();
-    assert.equal(config.apiKey.configured, false);
-    assert.equal(config.apiKey.source, 'none');
-  } finally {
-    await cleanup(emptyCtx);
-  }
 });
 
-test('generation falls back from exhausted and unavailable models and remembers model status', async () => {
+test('generation calls Cloudflare Workers AI FLUX.1 schnell and replaces markers', async () => {
   const png = await samplePng();
-  const ctx = await setup({}, '');
-  const { app, calls, setResponder, dir, store } = ctx;
+  const ctx = await setup({ CLOUDFLARE_ACCOUNT_ID: 'test-account', CLOUDFLARE_API_TOKEN: 'test-token' });
+  const { app, calls, setResponder } = ctx;
   try {
-    await jsonRequest(app, '/api/image-generation/config', {
-      method: 'PATCH',
-      headers: jsonHeaders,
-      body: JSON.stringify({ apiKey: 'test-key' }),
-    });
+    setResponder(() => imageResponse(png));
     const created = await jsonRequest(app, '/api/articles', {
       method: 'POST',
       headers: jsonHeaders,
@@ -225,39 +180,25 @@ test('generation falls back from exhausted and unavailable models and remembers 
       }),
     });
     const id = created.json.article.id;
-
-    // First model is exhausted; second model succeeds.
-    setResponder(({ model }) => {
-      if (model === AVAILABLE_IMAGE_MODELS[0]) {
-        return geminiError(429, 'RESOURCE_EXHAUSTED', 'Quota exceeded for this model.');
-      }
-      return imageResponse(png);
-    });
-    const first = await jsonRequest(app, `/api/articles/${id}/generate-images`, {
+    const result = await jsonRequest(app, `/api/articles/${id}/generate-images`, {
       method: 'POST',
       headers: jsonHeaders,
       body: JSON.stringify({ baseVersion: 1 }),
     });
-    assert.equal(first.response.status, 200, JSON.stringify(first.json));
-    assert.equal(first.json.generated.length, 1);
-    assert.equal(first.json.generated[0].model, AVAILABLE_IMAGE_MODELS[1]);
-    assert.equal(first.json.generated[0].description, 'sunset over the harbour');
-    assert.equal(first.json.failed.length, 0);
-    assert.deepEqual(
-      calls.map((call) => call.model),
-      [AVAILABLE_IMAGE_MODELS[0], AVAILABLE_IMAGE_MODELS[1]],
-    );
+    assert.equal(result.response.status, 200, JSON.stringify(result.json));
+    assert.equal(result.json.generated.length, 1);
+    assert.equal(result.json.generated[0].model, CLOUDFLARE_IMAGE_MODEL);
+    assert.equal(result.json.generated[0].description, 'sunset over the harbour');
+    assert.equal(result.json.failed.length, 0);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.accountId, 'test-account');
+    assert.equal(calls[0]?.apiToken, 'test-token');
+    assert.equal(calls[0]?.model, CLOUDFLARE_IMAGE_MODEL);
     assert.equal(calls[0]?.prompt, 'sunset over the harbour');
-    assert.equal(calls[0]?.apiKey, 'test-key');
-    assert.ok(calls[0]?.body.generationConfig.responseModalities.includes('IMAGE'));
+    assert.equal(calls[0]?.body.steps, 4);
+    assert.equal(typeof calls[0]?.body.seed, 'number');
 
-    const firstModel = first.json.config.models[0];
-    assert.equal(firstModel.exhausted, true);
-    assert.match(firstModel.exhaustedReason, /Quota exceeded/);
-    assert.ok(firstModel.exhaustedAt);
-    assert.equal(first.json.config.models[1].exhausted, false);
-
-    const updated = first.json.article;
+    const updated = result.json.article;
     assert.equal(updated.version, 2);
     const blocks = updated.content.content;
     assert.deepEqual(
@@ -274,145 +215,34 @@ test('generation falls back from exhausted and unavailable models and remembers 
     assert.equal(served.status, 200);
     assert.equal(served.headers.get('content-type'), 'image/png');
     assert.deepEqual(Buffer.from(await served.arrayBuffer()), png);
-
-    // Next marker: the exhausted first model is skipped, the second is now
-    // unavailable, and the third model succeeds.
-    const patched = await jsonRequest(app, `/api/articles/${id}`, {
-      method: 'PATCH',
-      headers: jsonHeaders,
-      body: JSON.stringify({ baseVersion: 2, content: paragraphDoc('Next ({[ a quiet library ]}) end') }),
-    });
-    assert.equal(patched.response.status, 200);
-    calls.length = 0;
-    setResponder(({ model }) => {
-      if (model === AVAILABLE_IMAGE_MODELS[1]) {
-        return geminiError(404, 'NOT_FOUND', 'models/gemini-2.5-flash-image is not found for API version v1beta');
-      }
-      return imageResponse(png);
-    });
-    const second = await jsonRequest(app, `/api/articles/${id}/generate-images`, {
-      method: 'POST',
-      headers: jsonHeaders,
-      body: JSON.stringify({ baseVersion: 3 }),
-    });
-    assert.equal(second.response.status, 200, JSON.stringify(second.json));
-    assert.equal(second.json.generated[0].model, AVAILABLE_IMAGE_MODELS[2]);
-    assert.deepEqual(
-      calls.map((call) => call.model),
-      [AVAILABLE_IMAGE_MODELS[1], AVAILABLE_IMAGE_MODELS[2]],
-    );
-    assert.deepEqual(
-      second.json.config.models.map((model: any) => model.exhausted),
-      [true, true, false],
-    );
-
-    // The last model hitting its quota marks it exhausted too, leaves the
-    // marker in place, and the next call is refused before any request.
-    const markerPatch = await jsonRequest(app, `/api/articles/${id}`, {
-      method: 'PATCH',
-      headers: jsonHeaders,
-      body: JSON.stringify({ baseVersion: 4, content: paragraphDoc('Again ({[ a mountain lake ]})') }),
-    });
-    assert.equal(markerPatch.response.status, 200);
-    calls.length = 0;
-    setResponder(() => geminiError(429, 'RESOURCE_EXHAUSTED', 'Quota exceeded for this model.'));
-    const third = await jsonRequest(app, `/api/articles/${id}/generate-images`, {
-      method: 'POST',
-      headers: jsonHeaders,
-      body: JSON.stringify({ baseVersion: 5 }),
-    });
-    assert.equal(third.response.status, 200, JSON.stringify(third.json));
-    assert.equal(third.json.generated.length, 0);
-    assert.equal(third.json.failed.length, 1);
-    assert.deepEqual(
-      calls.map((call) => call.model),
-      [AVAILABLE_IMAGE_MODELS[2]],
-    );
-    assert.ok(third.json.config.models.every((model: any) => model.exhausted));
-    assert.equal(store.getArticle(id)?.version, 5);
-
-    calls.length = 0;
-    const blocked = await jsonRequest(app, `/api/articles/${id}/generate-images`, {
-      method: 'POST',
-      headers: jsonHeaders,
-      body: JSON.stringify({ baseVersion: 5 }),
-    });
-    assert.equal(blocked.response.status, 422);
-    assert.equal(blocked.json.code, 'no-models');
-    assert.equal(calls.length, 0);
-    assert.equal(store.getArticle(id)?.version, 5);
-
-    // Resetting exhausted statuses allows the first model to be tried again.
-    await jsonRequest(app, '/api/image-generation/config', {
-      method: 'PATCH',
-      headers: jsonHeaders,
-      body: JSON.stringify({ resetExhausted: true }),
-    });
-    setResponder(() => imageResponse(png));
-    const fourth = await jsonRequest(app, `/api/articles/${id}/generate-images`, {
-      method: 'POST',
-      headers: jsonHeaders,
-      body: JSON.stringify({ baseVersion: 5 }),
-    });
-    assert.equal(fourth.response.status, 200, JSON.stringify(fourth.json));
-    assert.equal(fourth.json.generated[0].model, AVAILABLE_IMAGE_MODELS[0]);
-    assert.equal(fourth.json.config.models.every((model: any) => !model.exhausted), true);
   } finally {
     await cleanup(ctx);
   }
 });
 
-test('safety blocks, auth errors and transient failures do not mark a model exhausted', async () => {
-  const png = await samplePng();
-  const ctx = await setup({}, '');
-  const { app, calls, setResponder, imageGeneration } = ctx;
+test('Cloudflare auth, quota and safety failures are classified', async () => {
+  const ctx = await setup({ CLOUDFLARE_ACCOUNT_ID: 'test-account', CLOUDFLARE_API_TOKEN: 'test-token' });
+  const { imageGeneration, setResponder } = ctx;
   try {
-    await jsonRequest(app, '/api/image-generation/config', {
-      method: 'PATCH',
-      headers: jsonHeaders,
-      body: JSON.stringify({ apiKey: 'test-key' }),
-    });
-
-    calls.length = 0;
-    setResponder(
-      () =>
-        new Response(JSON.stringify({ promptFeedback: { blockReason: 'SAFETY' } }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        }),
-    );
-    const blocked = await imageGeneration.generateImage('unsafe prompt');
-    assert.equal(blocked.ok, false);
-    if (!blocked.ok) assert.equal(blocked.kind, 'prompt');
-    assert.deepEqual(
-      calls.map((call) => call.model),
-      [AVAILABLE_IMAGE_MODELS[0]],
-    );
-    assert.ok(imageGeneration.loadModels().every((model) => !model.exhausted));
-
-    calls.length = 0;
-    setResponder(() => geminiError(400, 'INVALID_ARGUMENT', 'API key not valid. Please pass a valid API key.'));
+    setResponder(() => cloudflareError(401, 'Invalid API Token.'));
     const auth = await imageGeneration.generateImage('a forest');
     assert.equal(auth.ok, false);
     if (!auth.ok) assert.equal(auth.kind, 'auth');
-    assert.equal(calls.length, 1);
-    assert.ok(imageGeneration.loadModels().every((model) => !model.exhausted));
 
-    calls.length = 0;
-    setResponder(({ model }) => {
-      if (model === AVAILABLE_IMAGE_MODELS[0]) {
-        return geminiError(503, 'UNAVAILABLE', 'The model is overloaded. Try again later.');
-      }
-      return imageResponse(png);
-    });
-    const transient = await imageGeneration.generateImage('a forest');
-    assert.equal(transient.ok, true);
-    if (transient.ok) assert.equal(transient.model, AVAILABLE_IMAGE_MODELS[1]);
-    assert.deepEqual(
-      calls.map((call) => call.model),
-      [AVAILABLE_IMAGE_MODELS[0], AVAILABLE_IMAGE_MODELS[1]],
-    );
-    assert.equal(imageGeneration.loadModels()[0]?.exhausted, false);
+    setResponder(() => cloudflareError(429, 'Daily Workers AI neuron quota exceeded.'));
+    const quota = await imageGeneration.generateImage('a forest');
+    assert.equal(quota.ok, false);
+    if (!quota.ok) assert.equal(quota.kind, 'exhausted');
+
+    setResponder(() => cloudflareError(400, 'The prompt was blocked by safety filters.'));
+    const blocked = await imageGeneration.generateImage('unsafe prompt');
+    assert.equal(blocked.ok, false);
+    if (!blocked.ok) assert.equal(blocked.kind, 'prompt');
+
+    setResponder(() => new Response(JSON.stringify({ success: true, result: {} }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    const invalid = await imageGeneration.generateImage('a forest');
+    assert.equal(invalid.ok, false);
+    if (!invalid.ok) assert.equal(invalid.kind, 'invalid');
   } finally {
     await cleanup(ctx);
   }
@@ -420,19 +250,14 @@ test('safety blocks, auth errors and transient failures do not mark a model exha
 
 test('generate-images keeps failed markers and reports partial results', async () => {
   const png = await samplePng();
-  const ctx = await setup({}, '');
+  const ctx = await setup({ CLOUDFLARE_ACCOUNT_ID: 'test-account', CLOUDFLARE_API_TOKEN: 'test-token' });
   const { app, setResponder } = ctx;
   try {
     setResponder(({ prompt }) =>
       prompt.includes('unsafe')
-        ? geminiError(400, 'INVALID_ARGUMENT', 'The prompt was blocked by safety filters.')
+        ? cloudflareError(400, 'The prompt was blocked by safety filters.')
         : imageResponse(png),
     );
-    await jsonRequest(app, '/api/image-generation/config', {
-      method: 'PATCH',
-      headers: jsonHeaders,
-      body: JSON.stringify({ apiKey: 'test-key' }),
-    });
     const created = await jsonRequest(app, '/api/articles', {
       method: 'POST',
       headers: jsonHeaders,
@@ -467,7 +292,6 @@ test('generate-images keeps failed markers and reports partial results', async (
     );
     assert.equal(blocks[3].content[0].text, 'Bad ({[ unsafe scene ]}) stays');
 
-    // The failed marker remains and can be retried on the next run.
     const retry = await jsonRequest(app, `/api/articles/${id}/generate-images`, {
       method: 'POST',
       headers: jsonHeaders,
@@ -482,8 +306,8 @@ test('generate-images keeps failed markers and reports partial results', async (
   }
 });
 
-test('generate-images validates markers, base version and API key', async () => {
-  const ctx = await setup({}, '');
+test('generate-images validates markers, credentials and base version', async () => {
+  const ctx = await setup({});
   const { app } = ctx;
   try {
     const created = await jsonRequest(app, '/api/articles', {
@@ -508,19 +332,18 @@ test('generate-images validates markers, base version and API key', async () => 
     });
     assert.equal(markerPatch.response.status, 200);
 
-    const missingKey = await jsonRequest(app, `/api/articles/${id}/generate-images`, {
+    const missingCreds = await jsonRequest(app, `/api/articles/${id}/generate-images`, {
       method: 'POST',
       headers: jsonHeaders,
       body: JSON.stringify({ baseVersion: 2 }),
     });
-    assert.equal(missingKey.response.status, 422);
-    assert.equal(missingKey.json.code, 'api-key-missing');
-    assert.equal(missingKey.json.config.apiKey.configured, false);
+    assert.equal(missingCreds.response.status, 422);
+    assert.equal(missingCreds.json.code, 'credentials-missing');
 
     await jsonRequest(app, '/api/image-generation/config', {
       method: 'PATCH',
       headers: jsonHeaders,
-      body: JSON.stringify({ apiKey: 'test-key' }),
+      body: JSON.stringify({ accountId: 'test-account', apiToken: 'test-token' }),
     });
     const stale = await jsonRequest(app, `/api/articles/${id}/generate-images`, {
       method: 'POST',

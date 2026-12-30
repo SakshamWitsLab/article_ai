@@ -62,20 +62,25 @@ function readBody(request) {
   });
 }
 
-/** Minimal Gemini generateContent mock used only by the e2e image-generation check. */
-async function startMockGemini(pngBuffer) {
+/** Minimal Cloudflare Workers AI mock used only by the e2e image-generation check. */
+async function startMockCloudflare(pngBuffer) {
   const server = http.createServer(async (request, response) => {
-    const send = (status, body) => {
+    const sendJson = (status, body) => {
       response.writeHead(status, { 'Content-Type': 'application/json' });
       response.end(JSON.stringify(body));
     };
     if (request.method !== 'POST') {
-      send(404, { error: { code: 404, status: 'NOT_FOUND', message: 'Not found.' } });
+      sendJson(404, { success: false, errors: [{ code: 1000, message: 'Not found.' }] });
       return;
     }
-    const match = /^\/v1beta\/models\/([^:]+):generateContent$/.exec(request.url ?? '');
+    const parsed = new URL(request.url ?? '/', 'http://127.0.0.1');
+    const match = /^\/accounts\/([^/]+)\/ai\/run\/(.+)$/.exec(parsed.pathname);
     if (!match) {
-      send(404, { error: { code: 404, status: 'NOT_FOUND', message: 'Unknown model endpoint.' } });
+      sendJson(404, { success: false, errors: [{ code: 1000, message: 'Unknown endpoint.' }] });
+      return;
+    }
+    if (request.headers.authorization !== 'Bearer e2e-token-1234') {
+      sendJson(401, { success: false, errors: [{ code: 1000, message: 'Invalid API Token.' }] });
       return;
     }
     let body = {};
@@ -84,31 +89,11 @@ async function startMockGemini(pngBuffer) {
     } catch {
       body = {};
     }
-    const model = decodeURIComponent(match[1]);
-    const prompt = body?.contents?.[0]?.parts?.[0]?.text ?? '';
-    if (model === 'gemini-3.1-flash-image') {
-      send(429, {
-        error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded for this model in the mock Gemini server.' },
-      });
+    if (/unsafe/i.test(String(body.prompt ?? ''))) {
+      sendJson(400, { success: false, errors: [{ code: 5006, message: 'The prompt was blocked by safety filters.' }] });
       return;
     }
-    if (/unsafe/i.test(String(prompt))) {
-      send(400, { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'The prompt was blocked by SAFETY filters.' } });
-      return;
-    }
-    if (model !== 'gemini-2.5-flash-image' && model !== 'gemini-3.1-flash-lite-image') {
-      send(404, { error: { code: 404, status: 'NOT_FOUND', message: `models/${model} is not found.` } });
-      return;
-    }
-    send(200, {
-      candidates: [
-        {
-          content: {
-            parts: [{ inlineData: { mimeType: 'image/png', data: pngBuffer.toString('base64') } }],
-          },
-        },
-      ],
-    });
+    sendJson(200, { success: true, result: { image: pngBuffer.toString('base64') } });
   });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -152,11 +137,11 @@ async function main() {
   let output = '';
   const logs = () => output.trim();
   let child = null;
-  let geminiMock = null;
+  let cloudflareMock = null;
 
   try {
     const mockPng = await sharp({ create: { width: 96, height: 64, channels: 3, background: '#5a7dff' } }).png().toBuffer();
-    geminiMock = await startMockGemini(mockPng);
+    cloudflareMock = await startMockCloudflare(mockPng);
     console.log(`\nStet e2e  ${baseUrl}\n  temporary data: ${dataDir}`);
     child = spawn(process.execPath, ['--import', 'tsx', 'apps/server/src/index.ts'], {
       cwd: repoRoot,
@@ -165,9 +150,11 @@ async function main() {
         PORT: String(port),
         STET_DATA_DIR: dataDir,
         NODE_ENV: 'test',
-        STET_GEMINI_API_BASE: `${geminiMock.url}/v1beta`,
-        STET_GEMINI_API_KEY: '',
-        GEMINI_API_KEY: '',
+        STET_CLOUDFLARE_API_BASE: cloudflareMock.url,
+        CLOUDFLARE_ACCOUNT_ID: '',
+        CLOUDFLARE_API_TOKEN: '',
+        CF_ACCOUNT_ID: '',
+        CF_API_TOKEN: '',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -192,7 +179,7 @@ async function main() {
     throw error;
   } finally {
     await stopServer(child);
-    if (geminiMock) await geminiMock.close();
+    if (cloudflareMock) await cloudflareMock.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 }
